@@ -1,18 +1,13 @@
-package engine
+package sim
 
-// A real, generic Entity-Component-System.
+// A real, generic Entity-Component-System — part of the simulated world (the
+// player, dynamic lights, and later creatures/items are entities).
 //
-//   * Entities are VERSIONED handles ({id, gen}) — after an entity is destroyed
-//     and its id reused, old handles fail `alive()`, so stale references never
-//     silently read the wrong entity.
+//   * Entities are VERSIONED handles ({id,gen}); a reused id fails `alive()` on
+//     stale handles, so dangling references never read the wrong entity.
 //   * Components of ANY type live in type-erased SPARSE SETS keyed by typeid.
-//     Adding a new component type is `add(w, e, MyComponent{...})` — nothing in
-//     the ECS itself changes.
-//   * O(1) add / remove / has / get; components are stored densely (packed) for
-//     cache-friendly iteration via view().
-//   * Systems are just procs that call view()/get() — see gather_point_lights.
-
-import rl "vendor:raylib"
+//     Adding a component type is just `add(w, e, MyComp{...})`.
+//   * O(1) add/get/has/remove; packed storage for cache-friendly `view()`.
 
 Entity :: struct {
 	id:  u32,
@@ -25,9 +20,6 @@ Slot :: struct {
 	alive: bool,
 }
 
-// A type-erased sparse set: `data` is a packed byte array of `elem_size`-sized
-// components; `ents[i]` is the entity owning dense slot i; `sparse` maps an
-// entity id to its dense index.
 @(private)
 Store :: struct {
 	elem_size: int,
@@ -67,7 +59,7 @@ spawn :: proc(w: ^ECS) -> Entity {
 		append(&w.slots, Slot{})
 	}
 	w.slots[id].alive = true
-	return Entity{id = id, gen = w.slots[id].gen}
+	return {id, w.slots[id].gen}
 }
 
 alive :: proc(w: ^ECS, e: Entity) -> bool {
@@ -78,7 +70,7 @@ destroy :: proc(w: ^ECS, e: Entity) {
 	if !alive(w, e) do return
 	for _, s in w.stores do store_remove(s, e.id)
 	w.slots[e.id].alive = false
-	w.slots[e.id].gen += 1 // invalidate every outstanding handle to this id
+	w.slots[e.id].gen += 1
 	append(&w.free, e.id)
 }
 
@@ -104,7 +96,6 @@ store_remove :: proc(s: ^Store, id: u32) {
 	last := len(s.ents) - 1
 	es := s.elem_size
 	if idx != last {
-		// swap-remove: move the last dense component into the hole
 		copy(s.data[idx * es:(idx + 1) * es], s.data[last * es:(last + 1) * es])
 		moved := s.ents[last]
 		s.ents[idx] = moved
@@ -115,7 +106,6 @@ store_remove :: proc(s: ^Store, id: u32) {
 	delete_key(&s.sparse, id)
 }
 
-// Add (or overwrite) a component of any type on an entity.
 add :: proc(w: ^ECS, e: Entity, comp: $T) {
 	if !alive(w, e) do return
 	s := store_of(w, typeid_of(T), size_of(T))
@@ -132,13 +122,9 @@ add :: proc(w: ^ECS, e: Entity, comp: $T) {
 
 get :: proc(w: ^ECS, e: Entity, $T: typeid) -> ^T {
 	if !alive(w, e) do return nil
-	return get_by_id(w, e.id, T)
-}
-
-get_by_id :: proc(w: ^ECS, id: u32, $T: typeid) -> ^T {
 	s, ok := w.stores[typeid_of(T)]
 	if !ok do return nil
-	idx, ok2 := s.sparse[id]
+	idx, ok2 := s.sparse[e.id]
 	if !ok2 do return nil
 	return at(s, idx, T)
 }
@@ -151,12 +137,8 @@ has :: proc(w: ^ECS, e: Entity, $T: typeid) -> bool {
 	return ok2
 }
 
-remove :: proc(w: ^ECS, e: Entity, $T: typeid) {
-	if s, ok := w.stores[typeid_of(T)]; ok do store_remove(s, e.id)
-}
-
-// Packed view of all components of type T, with the parallel entity ids. Don't
-// add/remove components of type T while iterating (it may reallocate).
+// Packed view of all components of type T with parallel entity ids. Don't
+// add/remove T while iterating (may reallocate).
 view :: proc(w: ^ECS, $T: typeid) -> (comps: []T, ents: []u32) {
 	s, ok := w.stores[typeid_of(T)]
 	if !ok do return nil, nil
@@ -166,32 +148,15 @@ view :: proc(w: ^ECS, $T: typeid) -> (comps: []T, ents: []u32) {
 	return
 }
 
-// ---- built-in components + a system ---------------------------------------
-
+// ---- built-in components -------------------------------------------------
 Transform :: struct {
-	pos:   rl.Vector3,
+	pos:   [3]f32,
 	yaw:   f32,
-	scale: f32,
+	pitch: f32,
 }
 
 Light :: struct {
-	color:  rl.Vector3,
+	color:  [3]f32,
 	radius: f32,
 	on:     bool,
-}
-
-// System: gather every enabled Light entity (that also has a Transform) into a
-// Point_Light buffer for the lighting shader. Returns the count written.
-gather_point_lights :: proc(w: ^ECS, out: []Point_Light) -> int {
-	lights, ents := view(w, Light)
-	n := 0
-	for i in 0 ..< len(lights) {
-		if !lights[i].on do continue
-		if n >= len(out) do break
-		pos: rl.Vector3
-		if tf := get_by_id(w, ents[i], Transform); tf != nil do pos = tf.pos
-		out[n] = Point_Light{pos, lights[i].color, lights[i].radius}
-		n += 1
-	}
-	return n
 }
